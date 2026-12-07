@@ -58,6 +58,7 @@ serve(async (req) => {
 
     let realTimeSlotId: string | null = null;
     let valor_total: number = 0;
+    let slotDate: string | null = null;
 
     if (isSellFluxId(time_slot_id)) {
       logStep("Modo SellFlux", { time_slot_id });
@@ -69,6 +70,7 @@ serve(async (req) => {
 
       const { date, time } = parsed;
       const startTime = `${time}:00`;
+      slotDate = date;
 
       // Agendamento online é só no Kartódromo Principal — a Pista Kids é por ordem
       // de chegada. Os horários das duas pistas têm a mesma data e hora, então a
@@ -106,13 +108,14 @@ serve(async (req) => {
 
       const { data: slot, error: slotError } = await supabase
         .from("time_slots")
-        .select("ocupados_atualmente, max_capacity, is_available")
+        .select("date, ocupados_atualmente, max_capacity, is_available")
         .eq("id", time_slot_id)
         .single();
 
       if (slotError || !slot) {
         return new Response(JSON.stringify({ error: "Horário não encontrado" }), { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 404 });
       }
+      slotDate = slot.date;
 
       if (!slot.is_available) {
         return new Response(JSON.stringify({ error: "Horário indisponível" }), { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 409 });
@@ -136,6 +139,21 @@ serve(async (req) => {
       const pricePerPilot = battery_type === "kids" ? Number(track?.price_kids) : Number(track?.price_per_pilot);
       valor_total = pricePerPilot * pilots;
       realTimeSlotId = time_slot_id;
+    }
+
+    // Dia bloqueado pela atendente no painel: não aceita reserva nova.
+    const { data: blocked, error: blockedError } = await supabase
+      .from("datas_bloqueadas")
+      .select("data")
+      .eq("data", slotDate)
+      .maybeSingle();
+    if (blockedError) {
+      logStep("ERRO ao consultar datas bloqueadas", { error: blockedError.message });
+      return new Response(JSON.stringify({ error: "Erro ao verificar a data. Tente novamente." }), { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 500 });
+    }
+    if (blocked) {
+      logStep("Data bloqueada", { slotDate });
+      return new Response(JSON.stringify({ error: "Essa data não está disponível para agendamento online. Escolha outro dia." }), { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 409 });
     }
 
     // Dados de rastreamento do Meta (usados no Purchase via Conversions API)

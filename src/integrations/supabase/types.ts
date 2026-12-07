@@ -39,6 +39,27 @@ export type Database = {
   }
   public: {
     Tables: {
+      datas_bloqueadas: {
+        Row: {
+          created_at: string
+          created_by: string | null
+          data: string
+          motivo: string | null
+        }
+        Insert: {
+          created_at?: string
+          created_by?: string | null
+          data: string
+          motivo?: string | null
+        }
+        Update: {
+          created_at?: string
+          created_by?: string | null
+          data?: string
+          motivo?: string | null
+        }
+        Relationships: []
+      }
       feriados: {
         Row: {
           created_at: string
@@ -481,6 +502,15 @@ export type Database = {
       }
       populate_holidays: { Args: { p_year: number }; Returns: undefined }
       recalc_slot_occupancy: { Args: { slot_id: string }; Returns: undefined }
+      block_date: {
+        Args: { p_data: string; p_motivo: string }
+        Returns: undefined
+      }
+      get_blocked_dates: {
+        Args: { p_from: string; p_to: string }
+        Returns: string[]
+      }
+      unblock_date: { Args: { p_data: string }; Returns: undefined }
       set_attendance: {
         Args: { p_id: string; p_status: string }
         Returns: undefined

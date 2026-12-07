@@ -9,13 +9,13 @@ import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { endOfMonth, format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { LogOut, CalendarDays, Loader2, Phone, Users, Printer, Check, X, ShieldCheck, Flag, Trash2, CreditCard, Download } from 'lucide-react';
+import { LogOut, CalendarDays, Loader2, Phone, Users, Printer, Check, X, ShieldCheck, Flag, Trash2, CreditCard, Download, Ban, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { buildMonthPdf, type MonthReservation } from '@/lib/month-report-pdf';
 
 type AttendanceStatus = 'present' | 'absent' | null;
-type Tab = 'presenca' | 'feriados';
+type Tab = 'presenca' | 'feriados' | 'bloqueios';
 
 interface Entry {
   id: string;
@@ -54,6 +54,13 @@ interface Holiday {
   origem: 'nacional' | 'municipal' | 'manual';
 }
 
+interface BlockedDate {
+  data: string;
+  motivo: string | null;
+  // Reservas pagas que já existem nesse dia (o bloqueio não cancela nenhuma).
+  reservasPagas: number;
+}
+
 export default function Presenca() {
   const navigate = useNavigate();
   const { user, isStaff, loading: authLoading, signOut } = useAtendenteAuth();
@@ -72,6 +79,12 @@ export default function Presenca() {
   const [newHolidayDate, setNewHolidayDate] = useState<Date | undefined>();
   const [newHolidayDesc, setNewHolidayDesc] = useState('');
   const [savingHoliday, setSavingHoliday] = useState(false);
+
+  const [blockedDates, setBlockedDates] = useState<BlockedDate[]>([]);
+  const [blockedLoading, setBlockedLoading] = useState(false);
+  const [newBlockDate, setNewBlockDate] = useState<Date | undefined>();
+  const [newBlockReason, setNewBlockReason] = useState('');
+  const [savingBlock, setSavingBlock] = useState(false);
 
   useEffect(() => {
     if (!authLoading && !user) navigate('/atendente/login', { replace: true });
@@ -136,11 +149,46 @@ export default function Presenca() {
     setHolidaysLoading(false);
   }, []);
 
+  const loadBlockedDates = useCallback(async () => {
+    setBlockedLoading(true);
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const { data, error } = await supabase
+      .from('datas_bloqueadas')
+      .select('data, motivo')
+      .gte('data', todayStr)
+      .order('data');
+    if (error) {
+      toast.error('Erro ao carregar datas bloqueadas');
+      setBlockedLoading(false);
+      return;
+    }
+
+    const dates = (data || []).map((b) => b.data);
+    const countByDate = new Map<string, number>();
+    if (dates.length > 0) {
+      const { data: paid } = await supabase
+        .from('reservations')
+        .select('id, time_slot:time_slots!inner(date)')
+        .eq('status', 'paid')
+        .in('time_slot.date', dates);
+      (paid || []).forEach((r) => {
+        const d = (r.time_slot as { date?: string } | null)?.date;
+        if (d) countByDate.set(d, (countByDate.get(d) || 0) + 1);
+      });
+    }
+
+    setBlockedDates(
+      (data || []).map((b) => ({ data: b.data, motivo: b.motivo, reservasPagas: countByDate.get(b.data) || 0 })),
+    );
+    setBlockedLoading(false);
+  }, []);
+
   useEffect(() => {
     if (!user || !isStaff) return;
     if (tab === 'presenca') loadDay(date);
     if (tab === 'feriados') loadHolidays();
-  }, [tab, date, user, isStaff, loadDay, loadHolidays]);
+    if (tab === 'bloqueios') loadBlockedDates();
+  }, [tab, date, user, isStaff, loadDay, loadHolidays, loadBlockedDates]);
 
   const setAttendance = async (entry: Entry, status: AttendanceStatus) => {
     const next = entry.attendance_status === status ? null : status;
@@ -239,6 +287,34 @@ export default function Presenca() {
     loadHolidays();
   };
 
+  const handleBlockDate = async () => {
+    if (!newBlockDate) return;
+    setSavingBlock(true);
+    const { error } = await supabase.rpc('block_date', {
+      p_data: format(newBlockDate, 'yyyy-MM-dd'),
+      p_motivo: newBlockReason,
+    });
+    setSavingBlock(false);
+    if (error) {
+      toast.error('Erro ao bloquear a data');
+      return;
+    }
+    toast.success('Data bloqueada — o site não aceita mais agendamento nesse dia.');
+    setNewBlockDate(undefined);
+    setNewBlockReason('');
+    loadBlockedDates();
+  };
+
+  const handleUnblockDate = async (data: string) => {
+    const { error } = await supabase.rpc('unblock_date', { p_data: data });
+    if (error) {
+      toast.error('Erro ao desbloquear a data');
+      return;
+    }
+    toast.success('Data liberada para agendamento');
+    loadBlockedDates();
+  };
+
   const counts = useMemo(() => {
     const present = entries.filter((e) => e.attendance_status === 'present').length;
     const absent = entries.filter((e) => e.attendance_status === 'absent').length;
@@ -281,6 +357,7 @@ export default function Presenca() {
           {([
             { id: 'presenca' as const, label: 'Presença' },
             { id: 'feriados' as const, label: 'Feriados' },
+            { id: 'bloqueios' as const, label: 'Bloquear datas' },
           ]).map((t) => (
             <button
               key={t.id}
@@ -513,6 +590,84 @@ export default function Presenca() {
                       <Trash2 className="w-3.5 h-3.5 text-destructive" />
                     </Button>
                   )}
+                </Card>
+              ))}
+            </div>
+          </div>
+        </main>
+      )}
+
+      {tab === 'bloqueios' && (
+        <main className="container max-w-2xl mx-auto px-4 py-6 space-y-4">
+          <Card className="p-4">
+            <h2 className="font-semibold text-sm mb-3 flex items-center gap-2">
+              <Ban className="w-4 h-4 text-destructive" />
+              Bloquear data
+            </h2>
+            <p className="text-xs text-muted-foreground mb-3">
+              No dia bloqueado o site não aceita agendamento: o dia aparece desabilitado no calendário do cliente.
+              Reservas que já foram pagas para esse dia não são canceladas — confira a lista abaixo e avise os clientes.
+            </p>
+            <div className="flex gap-2 flex-wrap">
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button variant="outline" className="min-w-[180px] justify-start">
+                    <CalendarDays className="w-4 h-4 mr-2" />
+                    {newBlockDate ? format(newBlockDate, "dd 'de' MMMM 'de' yyyy", { locale: ptBR }) : 'Escolher data'}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent className="w-auto p-0" align="start">
+                  <Calendar
+                    mode="single"
+                    selected={newBlockDate}
+                    onSelect={setNewBlockDate}
+                    locale={ptBR}
+                    disabled={{ before: new Date(new Date().setHours(0, 0, 0, 0)) }}
+                    className="pointer-events-auto"
+                  />
+                </PopoverContent>
+              </Popover>
+              <Input
+                placeholder="Motivo (opcional, só a equipe vê)"
+                value={newBlockReason}
+                onChange={(e) => setNewBlockReason(e.target.value)}
+                className="flex-1 min-w-[160px]"
+              />
+              <Button variant="destructive" onClick={handleBlockDate} disabled={!newBlockDate || savingBlock}>
+                {savingBlock ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Ban className="w-4 h-4 mr-2" />}
+                Bloquear
+              </Button>
+            </div>
+          </Card>
+
+          <div>
+            <h2 className="font-semibold text-sm mb-2 px-1">Datas bloqueadas</h2>
+            {blockedLoading && <Loader2 className="w-5 h-5 animate-spin text-muted-foreground mx-auto my-4" />}
+            {!blockedLoading && blockedDates.length === 0 && (
+              <Card className="p-6 text-center text-muted-foreground">Nenhuma data bloqueada a partir de hoje.</Card>
+            )}
+            <div className="space-y-1.5">
+              {blockedDates.map((b) => (
+                <Card key={b.data} className="p-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 flex-wrap">
+                    <span className="font-racing font-bold text-sm w-24">
+                      {format(new Date(`${b.data}T12:00:00`), 'dd/MM/yyyy', { locale: ptBR })}
+                    </span>
+                    <span className="text-xs text-muted-foreground w-16">
+                      {format(new Date(`${b.data}T12:00:00`), 'EEEE', { locale: ptBR })}
+                    </span>
+                    {b.motivo && <span className="text-sm">{b.motivo}</span>}
+                    {b.reservasPagas > 0 && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full border border-secondary text-secondary flex items-center gap-1">
+                        <AlertTriangle className="w-3 h-3" />
+                        {b.reservasPagas} reserva(s) paga(s) nesse dia
+                      </span>
+                    )}
+                  </div>
+                  <Button size="sm" variant="ghost" onClick={() => handleUnblockDate(b.data)}>
+                    <Trash2 className="w-3.5 h-3.5 mr-1 text-destructive" />
+                    Desbloquear
+                  </Button>
                 </Card>
               ))}
             </div>

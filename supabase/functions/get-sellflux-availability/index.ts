@@ -1,4 +1,5 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.57.2";
 
 const SELLFLUX_TOKEN = Deno.env.get("SELLFLUX_API_TOKEN")!;
 const SELLFLUX_ACTING_USER_ID = Deno.env.get("SELLFLUX_ACTING_USER_ID")!;
@@ -137,6 +138,37 @@ serve(async (req) => {
     }
 
     const operatingHours = getOperatingHoursForDate(date);
+
+    // Dia bloqueado pela atendente: todos os horários voltam sem vaga.
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    );
+    const { data: blocked, error: blockedError } = await supabase
+      .from("datas_bloqueadas")
+      .select("data")
+      .eq("data", date)
+      .maybeSingle();
+    if (blockedError) throw new Error(`Erro ao consultar datas bloqueadas: ${blockedError.message}`);
+
+    if (blocked) {
+      return new Response(
+        JSON.stringify({
+          date,
+          track: "Kartódromo Principal",
+          capacity: TRACK_CAPACITY,
+          blocked: true,
+          slots: operatingHours.map((time) => ({
+            time,
+            occupied: TRACK_CAPACITY,
+            available: 0,
+            capacity: TRACK_CAPACITY,
+            is_available: false,
+          })),
+        }),
+        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
     const schedules = await fetchSellFluxSchedules(date);
     const occupancy = calculateOccupancyBySlot(schedules);
