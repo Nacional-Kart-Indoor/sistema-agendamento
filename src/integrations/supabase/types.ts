@@ -222,7 +222,10 @@ export type Database = {
           payment_method: string | null
           pilotos_completos: boolean
           pilotos_token: string | null
+          paid_at: string | null
           reservation_code: string | null
+          seen_at: string | null
+          seen_by: string | null
           status: Database["public"]["Enums"]["reservation_status"]
           time_slot_id: string
           updated_at: string | null
@@ -511,6 +514,10 @@ export type Database = {
         Returns: string[]
       }
       unblock_date: { Args: { p_data: string }; Returns: undefined }
+      set_reservations_seen: {
+        Args: { p_ids: string[]; p_seen: boolean }
+        Returns: undefined
+      }
       set_attendance: {
         Args: { p_id: string; p_status: string }
         Returns: undefined

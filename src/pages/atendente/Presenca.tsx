@@ -9,13 +9,34 @@ import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { endOfMonth, format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
-import { LogOut, CalendarDays, Loader2, Phone, Users, Printer, Check, X, ShieldCheck, Flag, Trash2, CreditCard, Download, Ban, AlertTriangle } from 'lucide-react';
+import { LogOut, CalendarDays, Loader2, Phone, Users, Printer, Check, X, ShieldCheck, Flag, Trash2, CreditCard, Download, Ban, AlertTriangle, Bell, Eye, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { buildMonthPdf, type MonthReservation } from '@/lib/month-report-pdf';
 
 type AttendanceStatus = 'present' | 'absent' | null;
-type Tab = 'presenca' | 'feriados' | 'bloqueios';
+type Tab = 'presenca' | 'ultimos' | 'feriados' | 'bloqueios';
+
+// Quantas reservas pagas mais recentes a aba "Últimos agendamentos" mostra.
+const RECENT_LIMIT = 50;
+// De quanto em quanto tempo o painel procura reservas novas (ms).
+const RECENT_REFRESH_MS = 60_000;
+
+interface RecentReservation {
+  id: string;
+  reservation_code: string | null;
+  customer_name: string;
+  customer_phone: string;
+  num_pilots: number;
+  battery_type: string;
+  valor_total: number;
+  payment_method: string | null;
+  created_at: string | null;
+  paid_at: string | null;
+  seen_at: string | null;
+  slotDate: string;
+  slotTime: string;
+}
 
 interface Entry {
   id: string;
@@ -79,6 +100,11 @@ export default function Presenca() {
   const [newHolidayDate, setNewHolidayDate] = useState<Date | undefined>();
   const [newHolidayDesc, setNewHolidayDesc] = useState('');
   const [savingHoliday, setSavingHoliday] = useState(false);
+
+  const [recent, setRecent] = useState<RecentReservation[]>([]);
+  const [recentLoading, setRecentLoading] = useState(false);
+  const [unseenCount, setUnseenCount] = useState(0);
+  const [savingSeen, setSavingSeen] = useState<string | null>(null);
 
   const [blockedDates, setBlockedDates] = useState<BlockedDate[]>([]);
   const [blockedLoading, setBlockedLoading] = useState(false);
@@ -149,6 +175,52 @@ export default function Presenca() {
     setHolidaysLoading(false);
   }, []);
 
+  // Contador do selo na aba: roda em qualquer aba, pra atendente ver que chegou reserva nova.
+  const loadUnseenCount = useCallback(async () => {
+    const { count } = await supabase
+      .from('reservations')
+      .select('id', { count: 'exact', head: true })
+      .eq('status', 'paid')
+      .is('seen_at', null);
+    setUnseenCount(count ?? 0);
+  }, []);
+
+  const loadRecent = useCallback(async (showSpinner = true) => {
+    if (showSpinner) setRecentLoading(true);
+    const { data, error } = await supabase
+      .from('reservations')
+      .select('id, reservation_code, customer_name, customer_phone, num_pilots, battery_type, valor_total, payment_method, created_at, paid_at, seen_at, time_slot:time_slots(date, start_time)')
+      .eq('status', 'paid')
+      .order('created_at', { ascending: false })
+      .limit(RECENT_LIMIT);
+    if (error) {
+      if (showSpinner) toast.error('Erro ao carregar os últimos agendamentos');
+      setRecentLoading(false);
+      return;
+    }
+    setRecent(
+      (data || []).map((r) => {
+        const slot = r.time_slot as { date?: string; start_time?: string } | null;
+        return {
+          id: r.id,
+          reservation_code: r.reservation_code,
+          customer_name: r.customer_name,
+          customer_phone: r.customer_phone,
+          num_pilots: r.num_pilots,
+          battery_type: r.battery_type,
+          valor_total: Number(r.valor_total),
+          payment_method: r.payment_method,
+          created_at: r.created_at,
+          paid_at: r.paid_at,
+          seen_at: r.seen_at,
+          slotDate: slot?.date ?? '',
+          slotTime: slot?.start_time ?? '',
+        };
+      }),
+    );
+    setRecentLoading(false);
+  }, []);
+
   const loadBlockedDates = useCallback(async () => {
     setBlockedLoading(true);
     const todayStr = format(new Date(), 'yyyy-MM-dd');
@@ -188,7 +260,33 @@ export default function Presenca() {
     if (tab === 'presenca') loadDay(date);
     if (tab === 'feriados') loadHolidays();
     if (tab === 'bloqueios') loadBlockedDates();
-  }, [tab, date, user, isStaff, loadDay, loadHolidays, loadBlockedDates]);
+    if (tab === 'ultimos') loadRecent();
+  }, [tab, date, user, isStaff, loadDay, loadHolidays, loadBlockedDates, loadRecent]);
+
+  // Procura reservas novas a cada minuto (selo da aba sempre; lista só com a aba aberta).
+  useEffect(() => {
+    if (!user || !isStaff) return;
+    loadUnseenCount();
+    const timer = setInterval(() => {
+      loadUnseenCount();
+      if (tab === 'ultimos') loadRecent(false);
+    }, RECENT_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [user, isStaff, tab, loadUnseenCount, loadRecent]);
+
+  const setSeen = async (ids: string[], seen: boolean, key: string) => {
+    if (ids.length === 0) return;
+    setSavingSeen(key);
+    const { error } = await supabase.rpc('set_reservations_seen', { p_ids: ids, p_seen: seen });
+    setSavingSeen(null);
+    if (error) {
+      toast.error('Erro ao marcar como visto');
+      return;
+    }
+    const now = new Date().toISOString();
+    setRecent((prev) => prev.map((r) => (ids.includes(r.id) ? { ...r, seen_at: seen ? (r.seen_at ?? now) : null } : r)));
+    loadUnseenCount();
+  };
 
   const setAttendance = async (entry: Entry, status: AttendanceStatus) => {
     const next = entry.attendance_status === status ? null : status;
@@ -356,6 +454,7 @@ export default function Presenca() {
         <div className="container max-w-4xl mx-auto px-4 flex gap-1">
           {([
             { id: 'presenca' as const, label: 'Presença' },
+            { id: 'ultimos' as const, label: 'Últimos agendamentos' },
             { id: 'feriados' as const, label: 'Feriados' },
             { id: 'bloqueios' as const, label: 'Bloquear datas' },
           ]).map((t) => (
@@ -363,11 +462,16 @@ export default function Presenca() {
               key={t.id}
               onClick={() => setTab(t.id)}
               className={cn(
-                'px-4 py-2.5 text-sm font-medium border-b-2 transition-colors',
+                'px-4 py-2.5 text-sm font-medium border-b-2 transition-colors flex items-center gap-1.5',
                 tab === t.id ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground',
               )}
             >
               {t.label}
+              {t.id === 'ultimos' && unseenCount > 0 && (
+                <span className="min-w-5 h-5 px-1.5 rounded-full bg-destructive text-destructive-foreground text-[11px] font-bold flex items-center justify-center">
+                  {unseenCount > 99 ? '99+' : unseenCount}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -511,6 +615,96 @@ export default function Presenca() {
                   >
                     {statusLabel}
                   </span>
+                </Card>
+              );
+            })}
+          </div>
+        </main>
+      )}
+
+      {tab === 'ultimos' && (
+        <main className="container max-w-4xl mx-auto px-4 py-6 space-y-4">
+          <Card className="p-4 flex items-center justify-between gap-3 flex-wrap">
+            <div>
+              <h2 className="font-semibold text-sm flex items-center gap-2">
+                <Bell className="w-4 h-4 text-primary" />
+                {unseenCount > 0 ? `${unseenCount} agendamento(s) novo(s) para conferir` : 'Tudo visto'}
+              </h2>
+              <p className="text-xs text-muted-foreground mt-1">
+                Reservas pagas mais recentes primeiro. A lista atualiza sozinha a cada minuto.
+              </p>
+            </div>
+            <Button
+              variant="secondary"
+              disabled={savingSeen === 'all' || !recent.some((r) => !r.seen_at)}
+              onClick={() => setSeen(recent.filter((r) => !r.seen_at).map((r) => r.id), true, 'all')}
+            >
+              {savingSeen === 'all' ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Check className="w-4 h-4 mr-2" />}
+              Marcar todos como vistos
+            </Button>
+          </Card>
+
+          {recentLoading && <Loader2 className="w-5 h-5 animate-spin text-muted-foreground mx-auto my-4" />}
+          {!recentLoading && recent.length === 0 && (
+            <Card className="p-6 text-center text-muted-foreground">Nenhuma reserva paga ainda.</Card>
+          )}
+
+          <div className="space-y-2">
+            {recent.map((r) => {
+              const isNew = !r.seen_at;
+              const when = r.paid_at || r.created_at;
+              return (
+                <Card
+                  key={r.id}
+                  className={cn('p-3 flex items-center justify-between gap-3 flex-wrap', isNew && 'border-primary bg-primary/5')}
+                >
+                  <div className="space-y-1">
+                    <p className="font-medium leading-tight flex items-center gap-2 flex-wrap">
+                      {isNew && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-primary text-primary-foreground font-bold">NOVO</span>
+                      )}
+                      {r.customer_name}
+                      {r.reservation_code && <span className="text-xs text-muted-foreground font-normal">#{r.reservation_code}</span>}
+                    </p>
+                    <p className="text-sm">
+                      <CalendarDays className="w-3.5 h-3.5 inline mr-1 -mt-0.5 text-primary" />
+                      {r.slotDate
+                        ? `${format(new Date(`${r.slotDate}T12:00:00`), "EEE, dd/MM", { locale: ptBR })} às ${r.slotTime.slice(0, 5)}`
+                        : 'Horário não informado'}
+                    </p>
+                    <p className="text-xs text-muted-foreground flex items-center gap-3 flex-wrap">
+                      <span className="flex items-center gap-1"><Phone className="w-3 h-3" />{r.customer_phone}</span>
+                      <span className="flex items-center gap-1"><Users className="w-3 h-3" />{r.num_pilots}{r.battery_type === 'kids' ? ' (kids)' : ''}</span>
+                      <span className="flex items-center gap-1">
+                        <CreditCard className="w-3 h-3" />
+                        {paymentLabel(r.payment_method)} · {r.valor_total.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}
+                      </span>
+                      {when && <span>Pago em {format(new Date(when), 'dd/MM HH:mm')}</span>}
+                    </p>
+                  </div>
+                  {isNew ? (
+                    <Button size="sm" variant="racing" disabled={savingSeen === r.id} onClick={() => setSeen([r.id], true, r.id)}>
+                      {savingSeen === r.id ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Eye className="w-4 h-4 mr-1" />}
+                      Marcar como visto
+                    </Button>
+                  ) : (
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                      <span className="flex items-center gap-1 text-racing-green">
+                        <Check className="w-3.5 h-3.5" />
+                        Visto{r.seen_at ? ` ${format(new Date(r.seen_at), 'dd/MM HH:mm')}` : ''}
+                      </span>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="h-7 w-7"
+                        title="Desfazer (voltar para novo)"
+                        disabled={savingSeen === r.id}
+                        onClick={() => setSeen([r.id], false, r.id)}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  )}
                 </Card>
               );
             })}
